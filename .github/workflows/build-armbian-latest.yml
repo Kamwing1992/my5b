@@ -189,11 +189,21 @@ jobs:
             COMPRESS_OUTPUTIMAGE=${{ inputs.compress_format }} \
             SHARE_LOG=yes
 
+      - name: Split oversized images for GitHub Release (2 GiB limit)
+        run: |
+          for f in build/output/images/*.img.xz build/output/images/*.img.zst build/output/images/*.img.gz; do
+            [ -f "$f" ] || continue
+            size=$(stat -c%s "$f")
+            if [ "$size" -ge 2040000000 ]; then
+              echo "Splitting $f ($size bytes) into 1900M chunks..."
+              split -b 1900M --numeric-suffixes=1 --suffix-length=2 "$f" "${f}.part"
+              rm -f "$f"
+            fi
+          done
+
       - name: Publish image to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('{0}-{1}-{2}-{3}-r{4}', inputs.board, inputs.release, inputs.kernel_branch, inputs.ui, github.run_number) }}
           name: "Armbian ${{ inputs.board }} ${{ inputs.release }} (${{ inputs.kernel_branch }} / ${{ inputs.ui }})"
-          files: |
-            build/output/images/*.img.*
-            build/output/images/*.sha
+          files: build/output/images/*.img.*
