@@ -1,0 +1,199 @@
+name: Build Latest Armbian (Multi-Option)
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "1. 开发板型号"
+        required: true
+        default: "orangepi5-plus"
+        type: choice
+        options:
+          - orangepi5-plus
+          - orangepi5b
+          - orangepi5
+          - orangepi5-max
+          - orangepi5-ultra
+          - nanopct6-lts
+      release:
+        description: "2. 发行版（resolute=Ubuntu 26.04，noble=24.04，trixie=Debian 13）"
+        required: true
+        default: "resolute"
+        type: choice
+        options:
+          - resolute
+          - noble
+          - trixie
+          - forky
+          - bookworm
+      kernel_branch:
+        description: "3. 内核分支（vendor=6.1 硬件加速/NPU最稳；current=主线稳定；edge=主线最新）"
+        required: true
+        default: "vendor"
+        type: choice
+        options:
+          - vendor
+          - current
+          - edge
+      ui:
+        description: "4. 系统形态（VNC推荐 xfce；无桌面选 server/minimal）"
+        required: true
+        default: "xfce"
+        type: choice
+        options:
+          - xfce
+          - server
+          - minimal
+          - gnome
+          - kde-plasma
+          - cinnamon
+          - mate
+      desktop_tier:
+        description: "5. 桌面软件档位（仅选桌面版时生效：minimal最轻，mid标准，full全量）"
+        required: true
+        default: "mid"
+        type: choice
+        options:
+          - mid
+          - minimal
+          - full
+      rootfs_type:
+        description: "6. 根文件系统类型（ext4最稳，btrfs支持快照）"
+        required: true
+        default: "ext4"
+        type: choice
+        options:
+          - ext4
+          - btrfs
+          - f2fs
+      compress_format:
+        description: "7. 输出镜像压缩格式"
+        required: true
+        default: "sha,img,xz"
+        type: choice
+        options:
+          - sha,img,xz
+          - sha,img,zst
+          - sha,img,gz
+      default_locale:
+        description: "8. 默认语言与中文支持（选 custom-only 则仅使用仓库自带的 customize-image.sh）"
+        required: true
+        default: "en_US.UTF-8"
+        type: choice
+        options:
+          - en_US.UTF-8
+          - zh_CN.UTF-8
+          - custom-only
+      extra_packages:
+        description: "9. 额外预装的 apt 软件包（空格分隔，例如：tigervnc-standalone-server vim htop）"
+        required: false
+        default: "tigervnc-standalone-server"
+        type: string
+      release_tag:
+        description: "10. 自定义 Release Tag（留空则自动按板型/版本/运行号生成）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-armbian:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Checkout user repo (for userpatches)
+        uses: actions/checkout@v4
+        with:
+          path: custom
+
+      - name: Free disk space (ARM64 safe)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af || true
+          df -h
+
+      - name: Tune host memory overcommit
+        run: sudo sysctl -w vm.overcommit_memory=1
+
+      - name: Checkout latest armbian/build (main)
+        uses: actions/checkout@v4
+        with:
+          repository: armbian/build
+          ref: main
+          fetch-depth: 1
+          path: build
+
+      - name: Sync userpatches and generate customization script
+        env:
+          DEFAULT_LOCALE: ${{ inputs.default_locale }}
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          mkdir -p build/userpatches
+          if [ -d custom/userpatches ]; then
+            rsync -av custom/userpatches/. build/userpatches/
+          fi
+
+          if [ "$DEFAULT_LOCALE" != "custom-only" ]; then
+            LANG_VAL="en_US.UTF-8"
+            LANGUAGE_VAL="en_US:en"
+            if [ "$DEFAULT_LOCALE" = "zh_CN.UTF-8" ]; then
+              LANG_VAL="zh_CN.UTF-8"
+              LANGUAGE_VAL="zh_CN:en"
+            fi
+
+            cat <<EOF > build/userpatches/customize-image.sh
+          #!/bin/bash
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+
+          apt-get update
+          apt-get install -y --no-install-recommends locales fonts-noto-cjk ${EXTRA_PACKAGES}
+
+          sed -i -E 's/^# *(en_US\.UTF-8|zh_CN\.UTF-8|zh_CN\.GBK)/\1/' /etc/locale.gen
+          locale-gen
+          update-locale LANG=${LANG_VAL} LANGUAGE=${LANGUAGE_VAL}
+
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          EOF
+            chmod +x build/userpatches/customize-image.sh
+          fi
+
+      - name: Fallback mmdebstrap mirror to Debian Salsa (if needed)
+        run: |
+          if grep -q 'gitlab.mister-muffin.de/josch/mmdebstrap' build/lib/functions/rootfs/rootfs-create.sh; then
+            sed -i 's|fetch_from_repo "https://gitlab.mister-muffin.de/josch/mmdebstrap" "${debootstrap_name}" "${mmdebstrap_branch}"|fetch_from_repo "https://salsa.debian.org/debian/mmdebstrap" "${debootstrap_name}" "branch:master"|' \
+              build/lib/functions/rootfs/rootfs-create.sh
+          fi
+
+      - name: Build Armbian ${{ inputs.release }} for ${{ inputs.board }}
+        working-directory: build
+        run: |
+          UI_ARGS="BUILD_MINIMAL=no BUILD_DESKTOP=no"
+          if [ "${{ inputs.ui }}" = "minimal" ]; then
+            UI_ARGS="BUILD_MINIMAL=yes BUILD_DESKTOP=no"
+          elif [ "${{ inputs.ui }}" != "server" ]; then
+            UI_ARGS="BUILD_MINIMAL=no BUILD_DESKTOP=yes DESKTOP_ENVIRONMENT=${{ inputs.ui }} DESKTOP_ENVIRONMENT_CONFIG_NAME=config_base DESKTOP_TIER=${{ inputs.desktop_tier }}"
+          fi
+
+          ./compile.sh build \
+            BOARD=${{ inputs.board }} \
+            BRANCH=${{ inputs.kernel_branch }} \
+            RELEASE=${{ inputs.release }} \
+            $UI_ARGS \
+            ROOTFS_TYPE=${{ inputs.rootfs_type }} \
+            KERNEL_CONFIGURE=no \
+            EXPERT=yes \
+            COMPRESS_OUTPUTIMAGE=${{ inputs.compress_format }} \
+            SHARE_LOG=yes
+
+      - name: Publish image to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('{0}-{1}-{2}-{3}-r{4}', inputs.board, inputs.release, inputs.kernel_branch, inputs.ui, github.run_number) }}
+          name: "Armbian ${{ inputs.board }} ${{ inputs.release }} (${{ inputs.kernel_branch }} / ${{ inputs.ui }})"
+          files: |
+            build/output/images/*.img.*
+            build/output/images/*.sha
