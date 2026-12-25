@@ -66,17 +66,8 @@ on:
           - ext4
           - btrfs
           - f2fs
-      compress_format:
-        description: "7. 输出镜像压缩格式"
-        required: true
-        default: "sha,img,xz"
-        type: choice
-        options:
-          - sha,img,xz
-          - sha,img,zst
-          - sha,img,gz
       default_locale:
-        description: "8. 默认语言与中文支持（选 custom-only 则仅使用仓库自带的 customize-image.sh）"
+        description: "7. 默认语言与中文支持（选 custom-only 则仅用仓库自带的 customize-image.sh）"
         required: true
         default: "en_US.UTF-8"
         type: choice
@@ -84,10 +75,15 @@ on:
           - en_US.UTF-8
           - zh_CN.UTF-8
           - custom-only
-      extra_packages:
-        description: "9. 额外预装的 apt 软件包（空格分隔，例如：tigervnc-standalone-server vim htop）"
+      vnc_password:
+        description: "8. x11vnc 默认密码（桌面版自动启用 5900 端口；留空则不安装 x11vnc）"
         required: false
-        default: "tigervnc-standalone-server"
+        default: "123456"
+        type: string
+      extra_packages:
+        description: "9. 额外预装的 apt 软件包（空格分隔，例如：vim htop git）"
+        required: false
+        default: ""
         type: string
       release_tag:
         description: "10. 自定义 Release Tag（留空则自动按板型/版本/运行号生成）"
@@ -129,6 +125,8 @@ jobs:
         env:
           DEFAULT_LOCALE: ${{ inputs.default_locale }}
           EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          UI_CHOICE: ${{ inputs.ui }}
+          VNC_PASSWORD: ${{ inputs.vnc_password }}
         run: |
           mkdir -p build/userpatches
           if [ -d custom/userpatches ]; then
@@ -147,14 +145,105 @@ jobs:
           #!/bin/bash
           set -e
           export DEBIAN_FRONTEND=noninteractive
+          LANG_VAL="${LANG_VAL}"
+          LANGUAGE_VAL="${LANGUAGE_VAL}"
+          EXTRA_PACKAGES="${EXTRA_PACKAGES}"
+          UI_CHOICE="${UI_CHOICE}"
+          VNC_PASSWORD="${VNC_PASSWORD}"
+          EOF
 
+            cat <<'EOF' >> build/userpatches/customize-image.sh
+
+          # 1. 安装语言包、中文字体、x11vnc（桌面版）及额外软件包
           apt-get update
-          apt-get install -y --no-install-recommends locales fonts-noto-cjk ${EXTRA_PACKAGES}
+          INSTALL_PKGS="locales fonts-noto-cjk ${EXTRA_PACKAGES}"
+          if [ "$UI_CHOICE" != "server" ] && [ "$UI_CHOICE" != "minimal" ] && [ -n "$VNC_PASSWORD" ]; then
+            INSTALL_PKGS="${INSTALL_PKGS} x11vnc"
+          fi
+          apt-get install -y --no-install-recommends ${INSTALL_PKGS}
 
+          # 2. 配置中英文字符集
           sed -i -E 's/^# *(en_US\.UTF-8|zh_CN\.UTF-8|zh_CN\.GBK)/\1/' /etc/locale.gen
           locale-gen
-          update-locale LANG=${LANG_VAL} LANGUAGE=${LANGUAGE_VAL}
+          update-locale LANG="${LANG_VAL}" LANGUAGE="${LANGUAGE_VAL}"
 
+          # 3. 桌面版专属配置：x11vnc(5900)、去 Polkit 弹窗、LightDM 自动登录
+          if [ "$UI_CHOICE" != "server" ] && [ "$UI_CHOICE" != "minimal" ]; then
+            # 3.1 配置 x11vnc 开机自启（默认 5900 端口，自动识别 :0/:1）
+            if [ -n "$VNC_PASSWORD" ]; then
+              x11vnc -storepasswd "$VNC_PASSWORD" /etc/x11vnc.pass
+              chmod 600 /etc/x11vnc.pass
+
+              cat <<'SVC' > /etc/systemd/system/x11vnc.service
+          [Unit]
+          Description=x11vnc Remote Desktop Server
+          After=display-manager.service network-online.target
+          Wants=display-manager.service
+
+          [Service]
+          Type=simple
+          ExecStart=/bin/sh -c 'DISP=$(ls /tmp/.X11-unix/ 2>/dev/null | head -n1 | sed "s/^X/:/"); exec /usr/bin/x11vnc -auth guess -forever -loop -noxdamage -repeat -rfbauth /etc/x11vnc.pass -rfbport 5900 -shared -display "${DISP:-:0}"'
+          Restart=on-failure
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+          SVC
+              systemctl enable x11vnc.service
+            fi
+
+            # 3.2 添加 Polkit 规则，消除远程桌面 Wi-Fi 扫描与颜色管理弹窗
+            mkdir -p /etc/polkit-1/rules.d
+            cat <<'POLKIT' > /etc/polkit-1/rules.d/49-allow-vnc-nm-colord.rules
+          polkit.addRule(function(action, subject) {
+              if ((action.id == "org.freedesktop.NetworkManager.wifi.scan" ||
+                   action.id == "org.freedesktop.NetworkManager.network-control" ||
+                   action.id.indexOf("org.freedesktop.color-manager.") == 0) &&
+                  subject.isInGroup("sudo")) {
+                  return polkit.Result.YES;
+              }
+          });
+          POLKIT
+
+            # 3.3 首次创建普通用户（UID 1000）后自动配置 LightDM 免密自动登录
+            if [ -d /etc/lightdm ]; then
+              cat <<'SCRIPT' > /usr/local/sbin/armbian-setup-autologin.sh
+          #!/bin/sh
+          U=$(awk -F: '$3 == 1000 {print $1; exit}' /etc/passwd)
+          if [ -n "$U" ]; then
+            mkdir -p /etc/lightdm/lightdm.conf.d
+            printf "[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\n" "$U" > /etc/lightdm/lightdm.conf.d/50-autologin.conf
+          fi
+          SCRIPT
+              chmod +x /usr/local/sbin/armbian-setup-autologin.sh
+
+              cat <<'AUTO' > /etc/systemd/system/armbian-lightdm-autologin.service
+          [Unit]
+          Description=Configure LightDM autologin for first user
+          Before=display-manager.service
+          ConditionPathExists=!/etc/lightdm/lightdm.conf.d/50-autologin.conf
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/armbian-setup-autologin.sh
+
+          [Install]
+          WantedBy=multi-user.target
+          AUTO
+              systemctl enable armbian-lightdm-autologin.service
+            fi
+          fi
+
+          # 4. 配置 /boot/armbianEnv.txt：禁用熄屏 + 强制保持 HDMI 1080p 输出（无显示器也能连 x11vnc）
+          if [ -f /boot/armbianEnv.txt ]; then
+            if grep -q '^extraargs=' /boot/armbianEnv.txt; then
+              sed -i 's|^extraargs=.*|& consoleblank=0 video=HDMI-A-1:1920x1080@60D|' /boot/armbianEnv.txt
+            else
+              echo 'extraargs=consoleblank=0 video=HDMI-A-1:1920x1080@60D' >> /boot/armbianEnv.txt
+            fi
+          fi
+
+          # 5. 清理 apt 缓存
           apt-get clean
           rm -rf /var/lib/apt/lists/*
           EOF
@@ -186,7 +275,7 @@ jobs:
             ROOTFS_TYPE=${{ inputs.rootfs_type }} \
             KERNEL_CONFIGURE=no \
             EXPERT=yes \
-            COMPRESS_OUTPUTIMAGE=${{ inputs.compress_format }} \
+            COMPRESS_OUTPUTIMAGE=sha,img,xz \
             SHARE_LOG=yes
 
       - name: Split oversized images for GitHub Release (2 GiB limit)
